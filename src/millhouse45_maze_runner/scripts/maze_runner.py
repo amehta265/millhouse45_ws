@@ -16,7 +16,9 @@ Final - maze_runner
 #   DONE     -> goal sign read: stop and beep
 #
 # What each sign does (label numbers from the Lab 6 dataset):
-#   0 empty wall           -> look around: turn 90 deg left and look again (4 headings in total)
+#   0 empty wall           -> peek: turn PEEK_ANGLE to each side and read again (sign may be off-center
+#                             when the alley is narrower than the wall). Still empty -> look around:
+#                             turn 90 deg left and look again (4 headings in total)
 #   1 left                 -> turn +90, then drive to the next wall
 #   2 right                -> turn -90, then drive to the next wall
 #   3 do not enter, 4 stop -> turn 180, then drive to the next wall
@@ -30,7 +32,8 @@ Final - maze_runner
 #   CLASSIFY --(goal, at wall)--> DONE
 #   CLASSIFY --(left/right/turn around, at wall)--> TURN --> DRIVE (or ALIGN if a wall is right there)
 #   CLASSIFY --(any sign, wall far away)--> DRIVE
-#   CLASSIFY --(empty wall)--> TURN +90 --> CLASSIFY   (after 4 empty looks: turn to the most open side and drive)
+#   CLASSIFY --(empty wall, after ALIGN)--> TURN +-peek_angle --> CLASSIFY  (more open side first, then the other)
+#   CLASSIFY --(empty wall, peeks used up)--> TURN +90 --> CLASSIFY   (after 4 empty looks: turn to the most open side and drive)
 #
 #   subscribes: /scan, /odom, /image_raw/compressed
 #   publishes:  /cmd_vel
@@ -72,6 +75,7 @@ PARAMS = {
     'votes': 7,             # camera frames per reading
     'min_agree': 4,         # frames that must agree, otherwise read again
     'settle_time': 0.6,     # s, wait after stopping so the camera frame is not blurry or old
+    'peek_angle': 40.0,     # deg, how far we turn to each side to look for an off-center sign
     'camera_topic': '/image_raw/compressed',
     'model_path': '',       # empty = model/sign_knn.npz installed with this package
 }
@@ -136,7 +140,9 @@ class MazeRunner(Node):
         self.state_start = 0.0
         self.target_yaw = 0.0     # heading we hold while driving (snapped after every align / turn)
         self.turn_target = 0.0
-        self.after_turn = 'AUTO'  # where TURN goes when done: 'CLASSIFY' or 'AUTO' (drive, or align if a wall is close)
+        self.after_turn = 'AUTO'  # where TURN goes when done: 'CLASSIFY', 'PEEK' or 'AUTO' (drive, or align if a wall is close)
+        self.peeks = []           # peek angles still to try at this wall
+        self.peeking = False      # the current reading is from a peek (robot turned away from the wall)
         self.votes = []
         self.retries = 0
         self.looks = 0            # empty walls seen in a row while looking around
@@ -254,6 +260,12 @@ class MazeRunner(Node):
             self.stop_robot()
             self.target_yaw = self.yaw   # squared to the wall = new heading reference, removes odom drift
             self.retries = 0
+            # If the straight reading is empty, peek toward the more open side first (the wall sticks out past
+            # the alley on that side, so that is where an off-center sign usually is), then the other side
+            peek = self.p['peek_angle']
+            first = peek if range_at(self.scan, 90.0) > range_at(self.scan, -90.0) else -peek
+            self.peeks = [first, -first]
+            self.peeking = False
             self.set_state('CLASSIFY', 'square to the wall' if square else 'align timeout, read anyway')
             return
 
@@ -277,6 +289,12 @@ class MazeRunner(Node):
         front = self.front()
 
         if label == EMPTY:
+            if self.peeks:
+                angle = self.peeks.pop(0)
+                self.peeking = True
+                self.start_turn(angle, 'PEEK', 'empty straight on, peeking for an off-center sign')
+                return
+            self.peeking = False
             if self.looks < 3:
                 self.looks += 1
                 self.start_turn(90.0, 'CLASSIFY', f'empty wall, looking around ({self.looks}/3)')
@@ -288,10 +306,13 @@ class MazeRunner(Node):
             return
 
         self.looks = 0
-        if front > self.p['wall_dist']:
+        self.peeks = []
+        # (a peek looks at the wall at an angle, so the front distance there says nothing about how far the wall is)
+        if not self.peeking and front > self.p['wall_dist']:
             self.set_state('DRIVE', f'saw {NAMES[label]} on a far wall ({front:.2f} m), going closer to read it again')
             return
 
+        self.peeking = False
         if label == GOAL:
             self.set_state('DONE', 'GOAL sign read')
             return
@@ -302,6 +323,10 @@ class MazeRunner(Node):
         error = wrap(self.turn_target - self.yaw)
         if abs(error) < TURN_TOL:
             self.stop_robot()
+            if self.after_turn == 'PEEK':
+                # keep target_yaw = the squared-up heading, so the next turn (or peek) is measured from the wall
+                self.set_state('CLASSIFY', 'peek done, look')
+                return
             self.target_yaw = self.turn_target
             if self.after_turn == 'CLASSIFY':
                 self.set_state('CLASSIFY', 'turn done, look')
