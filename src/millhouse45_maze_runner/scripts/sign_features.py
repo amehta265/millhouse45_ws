@@ -5,12 +5,17 @@ import cv2
 import numpy as np
 
 # Pink signs: (U turn, stop, goal)
-PINK_LOW = (150, 100, 60)
+# Saturation/brightness floors raised (was 100, 60) so the mauve maze wall under cool lab light is not read as pink
+PINK_LOW = (150, 120, 130)
 PINK_HIGH = (179, 255, 255)
 # Arrows have lighter colors i.e. green, blue, cream
 # Empty walls are brownish red
 LIGHT_LOW = (140, 0, 0)
 LIGHT_HIGH = (255, 129, 255)
+# Neon green arrows look yellow under the warm lab light and fall just outside LIGHT (a goes up to ~143).
+# Extra mask for bright + strongly yellow pixels. The wall is too dark (L < 120) to get in.
+YELLOW_LOW = (150, 0, 155)
+YELLOW_HIGH = (255, 145, 255)
 
 MIN_AREA_FRAC = 0.006   # remove small blobs after masking to focus on target feat i.e. the sign
 SHAPE_SIZE = 20         # crop image to SHAPE_SIZE x SHAPE_SIZE
@@ -22,7 +27,8 @@ KERNEL = np.ones((5, 5), np.uint8)
 def color_masks(image):
     blurred = cv2.GaussianBlur(image, (5, 5), 0) # Some smoothing
     pink = cv2.inRange(cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV), PINK_LOW, PINK_HIGH) # separate image by pink range
-    light = cv2.inRange(cv2.cvtColor(blurred, cv2.COLOR_BGR2LAB), LIGHT_LOW, LIGHT_HIGH) # separate image by light
+    lab = cv2.cvtColor(blurred, cv2.COLOR_BGR2LAB)
+    light = cv2.inRange(lab, LIGHT_LOW, LIGHT_HIGH) | cv2.inRange(lab, YELLOW_LOW, YELLOW_HIGH) # separate image by light
     return [clean(pink), clean(light)]
 
 def clean(mask):
